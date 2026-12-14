@@ -22,28 +22,34 @@ not, see <https://www.gnu.org/licenses/>.
 .program fetchaddr
 .side_set 1
 .wrap_target
+    // The assymmetry in the number of IN PINS is because the PIO is setup to do a right
+    // shift and want to get the address lines into the lower 16 bits.
     WAIT 0 GPIO PIN_PICOREQ SIDE 1 
-    IN PINS, 8 SIDE 0 [5]
-    IN PINS, 24 SIDE 0
+    // Running at 125MHz is 8ns per cycle, and at 150MHz it is 6.66ns per cycle.
+    // If the mux is using a 10ns XC95144XL then in both cases 2 cycles plus the 2 
+    // from the pico's io flip flops means 4 cycles is enough to get the updated mux data.
+    IN PINS, 14 SIDE 0 [4]
+    IN PINS, 18 SIDE 0
     WAIT 1 GPIO PIN_PICOREQ SIDE 1 
 .wrap
 
 
 .program putdata
-.side_set 1
+// Side is ROME flags in bit 0 and data enable (i.e. pico is sending data to spectrum) on bit 1
+.side_set 2
 start:
-    PULL SIDE 0
+    PULL SIDE 0b00
 .wrap_target
-    OUT PINS, 8 SIDE 1 
-    MOV OSR, ~NULL SIDE 1
-    OUT PINDIRS, 8 SIDE 1
-    WAIT 1 GPIO PIN_PICOREQ SIDE 1
-    MOV OSR, NULL SIDE 1
-    OUT PINDIRS, 8 SIDE 1
-    PULL SIDE 1
-    MOV X, OSR SIDE 1
-    JMP !X, start SIDE 1
-    PULL SIDE 1
+    OUT PINS, 8 SIDE 0b01 
+    MOV OSR, ~NULL SIDE 0b01
+    OUT PINDIRS, 8 SIDE 0b11
+    WAIT 1 GPIO PIN_PICOREQ SIDE 0b11
+    MOV OSR, NULL SIDE 0b11
+    OUT PINDIRS, 8 SIDE 0b01
+    PULL SIDE 0b01
+    MOV X, OSR SIDE 0b01
+    JMP !X, start SIDE 0b01
+    PULL SIDE 0b01
 .wrap
 
 

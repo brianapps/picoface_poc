@@ -28,7 +28,7 @@ not, see <https://www.gnu.org/licenses/>.
 
 .type piohandler,%function
 
-// use a bunch of aliases for registers to back it
+// use a bunch of aliases for registers to make it
 // a bit easier to remember what registers are being
 // used for what.
 r_rom_addr .req r4
@@ -42,12 +42,33 @@ r_rom_data .req r11
 r_nmi_data .req r12
 
 
+// The handle picks up data from the fetchaddr pio. This reads a 28 bits (using a multiplexer) from
+// the zx spectrum's bus.
+// New layout
+//  bits 0-15 : full 16 bit address
+//  bit 16: /M1 flag = 0 for a M1 fetch 1 otherwise
+//  bit 17: Read flag = 1 for read this is effectively the /WR line
+//  bit 18: IOREQ
+//  bit 19: Not used 0
+//  bit 20-27: the value on the data lines D0-D7 (useful only for writes)
+//  bits 28-31: random (this is stuff on the other gpio pins that we don't care about)
+
+
 piohandler:
 
-    ldr r1, =((0 << 14 | 0x66) << 17)
-    mov r_nmi_rom_entry, r1               // r_nmi_rom_entry is shifted nmi entry address, this is M1 read at 0x66
+    // The hardware arranges the fetched data so the the RD, M1, and address bits are in the LSB.
+    // By doing a left shift we can bring the read flag into the carry flag and also the M1 and address into
+    // the most significant bits. This allow us to check for a read operation and then conveniently have the
+    // the address and M1 data is a way we can compare with a constant to see if it matches an NMI entry.
+    // Which is an M1 read (nM1=0) on 0x66. This constant is referred to a shifted address.
+    // We also do the same thing on the EXITNMI routine but this holds a bit of legacy baggage. Previously
+    // the code also checked if the exit routine was an M1 Read (which is what you get with a RETI) but
+    // this was changed to ignore the M1 flag which is why things are shifted one further bit to the left.
 
-    ldr r1, =((0 << 14 | EXITNMI) << 18)
+    ldr r1, =((0 << 16 | 0x66) << 15)   // Bit 31 is nM1 = 0, and bits 15-30 are the address 0x66
+    mov r_nmi_rom_entry, r1             // r_nmi_rom_entry is shifted nmi entry address, this is M1 read at 0x66
+
+    ldr r1, = (EXITNMI << 16)
     mov r_nmi_rom_exit, r1
                              
     
@@ -78,11 +99,15 @@ check_fifo_empty:
     // And this pulls 32 bits from the address/data fetcher pio state machine
     // This ends up with r0 holding
     //
+    // Old layout
     //  bits 0-13 : lower 14 bits of the spectrum address
+    //  bit 14: /M1 flag = 0 for a M1 fetch 1 otherwise
     //  bit 15: Read flag = 1 for read this is effectively the /WR line
-    //  bit 16: /M1 flag = 0 for a M1 fetch 1 otherwise
-    //  bits 17-24: the value on the data lines D0-D7 (useful only for writes)
+    //  bits 16-23: the value on the data lines D0-D7 (useful only for writes)
     //  bits 25-31: random (this is stuff on the other gpio pins that we don't care about)
+
+
+
 
     ldr r0, [r_pio_base, #PIO_FSTAT_OFFSET]
     lsr r0, r0, #(PIO_FSTAT_RXEMPTY_LSB + 1)
@@ -92,7 +117,7 @@ check_fifo_empty:
     // Point A: Cycle count starts here
 
     and r1, r0, r1                   // r1 now holds just address
-    lsl r2, r0, #17                  // carry flag is set for a read, and clear for a write
+    lsl r2, r0, #(32 - 17)           // carry flag is set for a read, and clear for a write
     bcc write_op
     ldr r3, [ r_rom_state, #0]       // r3 holds rom_state.flags
     lsr r3, r3, #1                   // CC is set if rom enable, zero flag is NMI check is enabled
@@ -163,6 +188,6 @@ write_op:
     // writes are allowed from the address in r_writable_from onwards
     cmp r1, r_writable_from
     blo main_loop
-    lsr r0, r0, #16
+    lsr r0, r0, #20
     strb r0, [r_rom_addr, r1]
     b main_loop
