@@ -18,6 +18,7 @@ not, see <https://www.gnu.org/licenses/>.
 #include "hardware/regs/addressmap.h"
 #include "hardware/regs/pio.h"
 #include "nmi.h"
+#include "rom_state.h"
 
 .global piohandler
 
@@ -56,10 +57,10 @@ r_nmi_data .req r12
 
 piohandler:
 
-    // The hardware arranges the fetched data so the the RD, M1, and address bits are in the LSB.
+    // The hardware arranges the fetched data so the RD, M1, and address bits are in the LSB.
     // By doing a left shift we can bring the read flag into the carry flag and also the M1 and address into
     // the most significant bits. This allow us to check for a read operation and then conveniently have the
-    // the address and M1 data is a way we can compare with a constant to see if it matches an NMI entry.
+    // the address and M1 data in a way we can compare with a constant to see if it matches an NMI entry.
     // Which is an M1 read (nM1=0) on 0x66. This constant is referred to a shifted address.
     // We also do the same thing on the EXITNMI routine but this holds a bit of legacy baggage. Previously
     // the code also checked if the exit routine was an M1 Read (which is what you get with a RETI) but
@@ -116,10 +117,13 @@ check_fifo_empty:
 
     // Point A: Cycle count starts here
 
-    and r1, r0, r1                   // r1 now holds just address
+    lsl r2, r0, #(32 - 18)          // move IOREQ into carry
+    bcc handle_ioreq
+
+    and r1, r0, r1                   // r1 now holds 14 bit address
     lsl r2, r0, #(32 - 17)           // carry flag is set for a read, and clear for a write
     bcc write_op
-    ldr r3, [ r_rom_state, #0]       // r3 holds rom_state.flags
+    ldr r3, [r_rom_state, #ROM_STATE_FLAGS]       // r3 holds rom_state.flags
     lsr r3, r3, #1                   // CC is set if rom enable, zero flag is NMI check is enabled
     bcc read_rom_disabled
     beq send_data
@@ -147,13 +151,13 @@ send_data:
 exit_nmi:
     // leaving nmi rom now
     
-    ldr r0, [r_rom_state, #12]     // read rom_state.flags_on_nmi_exit
+    ldr r0, [r_rom_state, #ROM_STATE_FLAGS_ON_NMI_EXIT]     // read rom_state.flags_on_nmi_exit
     // rom_state is zero to return to internal rom or 1 to serve up a custom ROM
     // Can just pass this to the putdata pio because 0 means set the /CSROM low to 
     // enable the internal rom, anything else means hold the /CSROM line high.
     str r0, [r_pio_base, #(PIO_TXF1_OFFSET) ] 
-    str r0, [r_rom_state, #0]      // restore the rom_state flags
-    ldr r0, [r_rom_state, #8]      // read writableStartAddress in case we are now going to serve up a writable rom
+    str r0, [r_rom_state, #ROM_STATE_FLAGS]      // restore the rom_state flags
+    ldr r0, [r_rom_state, #ROM_STATE_WRITEABLE_ADDRESS]      // read writableStartAddress in case we are now going to serve up a writable rom
     mov r_writable_from, r0        // and put into r_writable_from for later checks 
     mov r0, #1                     // set r_nmi_exit to an invalid shifted address, because (addr << 18) is never going to
                                    // equal 1. Therefore we have effectively disabled the nmi exit check from now on
@@ -161,7 +165,7 @@ exit_nmi:
     mov r_rom_addr, r_rom_data     // Restore the rom address to the normal rom, regardless of whether the rom is enabled or not
                                    
     mov r0, #0                     // And set a variable to say we aren't serving the nmi rom anymore
-    str r0, [r_rom_state, #4]    
+    str r0, [r_rom_state, #ROM_STATE_NMI_ACTIVE]    
     b main_loop
 
 read_rom_disabled:
@@ -178,8 +182,8 @@ activate_nmi:
     mov r_writable_from, r0                     // NMI always allows writes, so set allowable writes from 0 onwards
     mov r0, #1
     str r0, [r_pio_base, #(PIO_TXF1_OFFSET) ] 
-    str r0, [r_rom_state, #4]            // nmi routine is now active
-    str r0, [r_rom_state, #0]            // rom is enabled, because it is the nmi rom
+    str r0, [r_rom_state, #ROM_STATE_NMI_ACTIVE]            // nmi routine is now active
+    str r0, [r_rom_state, #ROM_STATE_FLAGS]            // rom is enabled, because it is the nmi rom
     mov r_nmi_exit, r_nmi_rom_exit           // and set r_nmi_exit to actual exit address from the nmi rom
     mov r_rom_addr, r_nmi_data
     b main_loop
@@ -190,4 +194,44 @@ write_op:
     blo main_loop
     lsr r0, r0, #20
     strb r0, [r_rom_addr, r1]
+    b main_loop
+
+handle_ioreq:
+    // For IO requests the timing is more relaxed. A single wait state is inserted
+    // to give peripherals time to decode the address before asking for more time.
+    // In our case this extra cycle is plenty and we don't need to add any further
+    // waits. 
+    lsl r2, r0, #(32 - 17)       // carry flag is set for a read, and clear for a write
+    bcc ioreq_write
+
+ioreq_read:
+    uxtb r2, r0  // r2 now holds just the lower 8 bits of the address
+    cmp r2, #63  // check if port 63, we make "in 63" return the current border colour.
+    bne  main_loop
+
+    ldr r2, [r_rom_state, #ROM_STATE_LAST_FE_WRITE]     // Value of last write to port 254
+    mov r3, #7
+    and r2, r2, r3   // mask out the border colour only
+    str r2, [r_pio_base, #(PIO_TXF2_OFFSET) ]   
+    b main_loop
+
+ioreq_write:
+    lsr r1, r0, #20     
+    uxth r3, r0
+    ldr r2, =0x1FFD
+    cmp r3, r2
+    bne 1f
+    strb r1, [r_rom_state, #ROM_STATE_LAST_1FFD_WRITE]
+    b main_loop
+1:
+    ldr r2, =0x7FFD
+    cmp r3, r2
+    bne 2f
+    strb r1, [r_rom_state, #ROM_STATE_LAST_7FFD_WRITE]
+    b main_loop
+2:
+    uxtb r2, r0  // r2 holds just the lower 8 bits of the address
+    cmp r2, #0xFE  // check if port 254
+    bne  main_loop
+    strb r1, [r_rom_state, #ROM_STATE_LAST_FE_WRITE]
     b main_loop

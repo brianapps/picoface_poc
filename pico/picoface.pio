@@ -34,40 +34,52 @@ not, see <https://www.gnu.org/licenses/>.
 .wrap
 
 
-.program putdata
-// Side is ROME flags in bit 0 and data enable (i.e. pico is sending data to spectrum) on bit 1
-.side_set 2
+// PIO to handle controlling the putting data on the Z80 in response
+// to memory read, this SM handles both the switching of the PIN_CSROM
+// line via the ROME (ROM Enable) pin on the Pico, these are located
+// next to each other on the picoFace model B to allow this control
+// Note the optionally side set so that the corresponding io routine
+// can control the data enable line without inferening with this SM.
+
+.program putdata_mem
+.side_set 2 opt
 start:
-    PULL SIDE 0b00
+    NOP SIDE 0b00
 .wrap_target
+    PULL
     OUT PINS, 8 SIDE 0b01 
-    MOV OSR, ~NULL SIDE 0b01
+    MOV OSR, ~NULL
     OUT PINDIRS, 8 SIDE 0b11
-    WAIT 1 GPIO PIN_PICOREQ SIDE 0b11
-    MOV OSR, NULL SIDE 0b11
+    WAIT 1 GPIO PIN_PICOREQ
+    MOV OSR, NULL
     OUT PINDIRS, 8 SIDE 0b01
-    PULL SIDE 0b01
-    MOV X, OSR SIDE 0b01
-    JMP !X, start SIDE 0b01
-    PULL SIDE 0b01
+    PULL
+    MOV X, OSR
+    JMP !X, start
 .wrap
 
 
-.program putdatastd
-.side_set 1
+// PIO to handle putting data on the Z80 bus in response
+// to an io read, this SM handles only the data enable line and leaves
+// the ROME line alone for memory operations. Again optional side sets
+// are needed
+
+
+.program putdata_io
+.side_set 1 opt
+start:
 .wrap_target
-    PULL SIDE 0
-    OUT PINS, 8 SIDE 1 [3]
-    MOV OSR, ~NULL SIDE 1
+    PULL
+    OUT PINS, 8  
+    MOV OSR, ~NULL 
     OUT PINDIRS, 8 SIDE 1
-    WAIT 1 GPIO PIN_PICOREQ SIDE 1
-    MOV OSR, NULL SIDE 0
+    WAIT 1 GPIO PIN_PICOREQ
+    MOV OSR, NULL
     OUT PINDIRS, 8 SIDE 0
 .wrap
 
-.program pushpull
-.wrap_target
-    PULL
-    MOV ISR, OSR
-    PUSH
-.wrap
+
+
+
+
+

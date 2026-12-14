@@ -43,6 +43,7 @@ not, see <https://www.gnu.org/licenses/>.
 #include "nmi.h"
 #include "picoface.h"
 #include "file_wrapper.h"
+#include "rom_state.h"
 
 extern const uint8_t FGH_ROM[];
 extern const uint32_t FGH_ROM_SIZE;
@@ -59,35 +60,17 @@ const uint8_t PIN_XE = 20;
 const uint8_t PIN_USER_SWITCH = 27;
 const uint8_t PIN_NMI = 21;
 
-const uint MY_SM = 0;
-const uint SM_OUTDATA = 1;
+const uint SM_FETCH_DATA = 0;
+const uint SM_OUTDATA_MEM = 1;
+const uint SM_OUTDATA_IO = 2;
 
 const uint8_t MUX0 = 4;
 const uint8_t MUX_DATA = MUX0 + 14 - 8;
 
 
-struct MYSTATE {
-    // bit 0 is set if we are serving a rom from the pico
-    // bit 1 is set if we should serve the nmi rom when we execute an instruction at 0x66
-    uint32_t flags;
-    // non-zero if the nmi rom is active.
-    uint32_t nmi_active;
-    // The address in ROM that writes are enabled from. If a ROM is active then
-    // we allow writes from this address onwards. For writable ROMs we prevent
-    // write below address 16 because the normal Spectrum rom does write to
-    // these lower locations in a number of places and relies on this having
-    // no effect. Setting this value above 16KB effectively disables writes and
-    // means we are serving a non-writable ROM
-    uint32_t writableStartAddress;
-    // Records whether a ROM was being served by the Pico when the nmi was
-    // activated. This allows us to return correctly when we exit the nmi routine
-    // and either restore or the internal ROM or continue serving up our custom
-    // ROM
-    uint32_t flags_on_nmi_exit;
-};
-
-volatile struct MYSTATE rom_state = {
-    .flags = 0,  .nmi_active=0, .writableStartAddress=32768, .flags_on_nmi_exit= 0
+volatile struct RomState rom_state = {
+    .flags = 0,  .nmi_active=0, .writableStartAddress=32768, .flags_on_nmi_exit= 0, 
+    .last_FE_write = 0, .last_7FFD_write = 0, .last_1FFD_write = 0
 };
 uint8_t rom_data[32768];
 static bool enable_logging = true;
@@ -109,8 +92,9 @@ extern "C" void piohandler();
 
 void __time_critical_func(do_my_pio)() {
     PIO pio = pio0;
-    pio_sm_claim(pio, MY_SM);
-    pio_sm_claim(pio, SM_OUTDATA);
+    pio_sm_claim(pio, SM_FETCH_DATA);
+    pio_sm_claim(pio, SM_OUTDATA_MEM);
+    pio_sm_claim(pio, SM_OUTDATA_IO);
     
     pio_gpio_init(pio, PIN_XE);
     pio_gpio_init(pio, PIN_CSROM);
@@ -120,25 +104,37 @@ void __time_critical_func(do_my_pio)() {
         pio_gpio_init(pio, MUX_DATA + i);
     }
 
-    pio_sm_set_consecutive_pindirs(pio, MY_SM, PIN_XE, 1, true);
-    pio_sm_set_consecutive_pindirs(pio, SM_OUTDATA, PIN_CSROM, 2, true);
-    pio_sm_set_consecutive_pindirs(pio, SM_OUTDATA, MUX_DATA, 8, false);
+    pio_sm_set_consecutive_pindirs(pio, SM_FETCH_DATA, PIN_XE, 1, true);
+
+    pio_sm_set_consecutive_pindirs(pio, SM_OUTDATA_MEM, PIN_CSROM, 2, true);
+    pio_sm_set_consecutive_pindirs(pio, SM_OUTDATA_MEM, MUX_DATA, 8, false);
+
+    // Not sure I need to do this, as the pins are bound to a PIO not a state machine
+    pio_sm_set_consecutive_pindirs(pio, SM_OUTDATA_IO, PIN_DATAE, 1, true);
+    pio_sm_set_consecutive_pindirs(pio, SM_OUTDATA_IO, MUX_DATA, 8, false);
+
 
     uint offset = pio_add_program(pio, &fetchaddr_program);
     pio_sm_config sm_config = fetchaddr_program_get_default_config(offset);
     sm_config_set_in_pins(&sm_config, MUX0);
     sm_config_set_in_shift(&sm_config, true, true, 32);
     sm_config_set_sideset_pins(&sm_config, PIN_XE);
+    pio_sm_init(pio, SM_FETCH_DATA, offset, &sm_config);
+    pio_sm_set_enabled(pio, SM_FETCH_DATA, true);
 
-    pio_sm_init(pio, MY_SM, offset, &sm_config);
-    pio_sm_set_enabled(pio, MY_SM, true);
-
-    offset = pio_add_program(pio, &putdata_program);
-    sm_config = putdata_program_get_default_config(offset);
+    offset = pio_add_program(pio, &putdata_mem_program);
+    sm_config = putdata_mem_program_get_default_config(offset);
     sm_config_set_sideset_pins(&sm_config, PIN_CSROM);
     sm_config_set_out_pins(&sm_config, MUX_DATA, 8);
-    pio_sm_init(pio, SM_OUTDATA, offset, &sm_config);
-    pio_sm_set_enabled(pio, SM_OUTDATA, true);
+    pio_sm_init(pio, SM_OUTDATA_MEM, offset, &sm_config);
+    pio_sm_set_enabled(pio, SM_OUTDATA_MEM, true);
+
+    offset = pio_add_program(pio, &putdata_io_program);
+    sm_config = putdata_io_program_get_default_config(offset);
+    sm_config_set_sideset_pins(&sm_config, PIN_DATAE);
+    sm_config_set_out_pins(&sm_config, MUX_DATA, 8);
+    pio_sm_init(pio, SM_OUTDATA_IO, offset, &sm_config);
+    pio_sm_set_enabled(pio, SM_OUTDATA_IO, true);
 
     piohandler();
 }
@@ -752,8 +748,6 @@ int main() {
     uint8_t* nmi_rom_data = rom_data + 16384;
 
     bool areConnected = false;
-
-    int pollc = 0;
 
 
     LOG("Starting...\n");
